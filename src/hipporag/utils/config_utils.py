@@ -14,7 +14,34 @@ logger = get_logger(__name__)
 @dataclass
 class BaseConfig:
     """One and only configuration."""
-    # LLM specific attributes 
+    # LLM specific attributes
+
+    # 识别记忆改进配置
+    recognition_gating_threshold: float = field(
+        default=0.62,
+        metadata={"help": "Raw cosine similarity threshold above which LLM reranking is skipped."}
+    )
+    recognition_soft_downweight: float = field(
+        default=0.15,
+        metadata={
+            "help": "Multiplier (<1.0) applied to candidate facts rejected by LLM instead of hard-dropping them. Set 0.0 for original hard filtering."}
+    )
+    enable_recognition_gating: bool = field(
+        default=True,
+        metadata={"help": "Whether to enable confidence gating for Recognition Memory."}
+    )
+
+    # 新增：节点特异性平滑模式 ('inverse' | 'power' | 'log')
+    node_specificity_mode: str = field(
+        default="inverse",
+        metadata={
+            "help": "Smoothing mode for node specificity: 'inverse' (1/N), 'power' (1/N^alpha), or 'log' (1/log(1+N))."}
+    )
+    # 新增：幂次平滑指数 alpha (推荐 0.3 ~ 0.5)
+    node_specificity_alpha: float = field(
+        default=0.3,
+        metadata={"help": "Exponent alpha when node_specificity_mode is 'power'."}
+    )
     llm_name: str = field(
         default="gpt-4o-mini",
         metadata={"help": "Class name indicating which LLM model to use."}

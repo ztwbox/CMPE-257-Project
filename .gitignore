@@ -22,3 +22,23 @@ data/
 clear_outputs_and_logs.sh
 # Ignore the env file
 .env
+# Local environments, credentials, caches, and generated experiment artifacts
+.venv/
+.venv-*/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+*.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.idea/
+.vscode/
+outputs/
+presentation/output/
+presentation/node_modules/
+*.inspect.ndjson

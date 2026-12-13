@@ -624,3 +624,53 @@ If you find this work useful, please consider citing our papers:
 - [x] Add support for vector database integration
 
 Please feel free to open an issue or PR if you have any questions or suggestions.
+\n+## Course Project Experiments
+\n+This section was added by the CMPE 257 project workflow.
+### Reproducing the 100-question comparison
+
+The course experiments compare standard dense RAG, HippoRAG2, and HippoRAG2 with logarithmic node specificity plus recognition gating. These commands assume Windows PowerShell from the repository root.
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e .
+$env:OPENAI_API_KEY = "<your-openai-api-key>"
+```
+
+Run the standard dense baseline:
+
+```powershell
+python main.py --dataset musique_100q --rag_type standard --llm_name gpt-4o-mini --embedding_name text-embedding-3-small --seed 42
+```
+
+Run the original HippoRAG2 configuration with inverse node specificity and recognition gating disabled:
+
+```powershell
+python main.py --dataset musique_100q --rag_type hipporag --llm_name gpt-4o-mini --embedding_name text-embedding-3-small --seed 42
+```
+
+Run the reproducible course comparison. The runner uses seed `42`, temperature `0`, retrieval top-k `200`, answer top-k `5`, and recognition threshold `0.62`:
+
+```powershell
+python experiments/run_musique_comparison.py --dataset musique
+python experiments/run_musique_comparison.py --dataset 2wikimultihopqa
+python experiments/run_musique_comparison.py --dataset hotpotqa
+```
+
+Results are printed as a comparison table and saved below `outputs/`. The table includes exact match, F1, Recall@5, and gate pass/skip statistics.
+
+Inspect HotpotQA gate behavior at the thresholds used in the report:
+
+```powershell
+python experiments/diagnose_gating.py --dataset hotpotqa --threshold 0.62
+python experiments/diagnose_gating.py --dataset hotpotqa --threshold 0.68
+python experiments/diagnose_gating.py --dataset hotpotqa --threshold 0.70
+```
+
+Keep credentials outside the repository. Use a current-process variable or a secret manager; never commit an API key, `.env` file, cached credential, or secret-bearing log. Before committing, inspect staged files and search for exposed keys:
+
+```powershell
+git diff --cached --name-only
+git grep -n -I -E "sk-[A-Za-z0-9_-]{20,}|OPENAI_API_KEY[[:space:]]*=[[:space:]]*[^<]" -- .
+```
+
+If an API key has been exposed, revoke it in the provider dashboard and create a replacement.

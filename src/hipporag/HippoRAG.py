@@ -56,6 +56,27 @@ class HippoRAG:
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
 
+    def _compute_node_specificity(self, num_chunks: int) -> float:
+        """
+        平滑计算节点特异性权重，缓解仅出现 1 次的 OpenIE 抽取噪音被过度放大的问题。
+        """
+        if num_chunks <= 0:
+            return 0.0
+
+        mode = getattr(self.global_config, "node_specificity_mode", "power")
+        if mode == "inverse":
+            # 原论文公式: |P_i|^(-1)
+            return 1.0 / num_chunks
+        elif mode == "power":
+            # 幂次平滑: |P_i|^(-alpha)，alpha=0.5 时即为 1 / sqrt(|P_i|)
+            alpha = getattr(self.global_config, "node_specificity_alpha", 0.5)
+            return 1.0 / (num_chunks ** alpha)
+        elif mode == "log":
+            # 次线性对数平滑: 1 / log(1 + |P_i|)，加 1 防止 num_chunks=1 时分母为 0
+            return 1.0 / np.log1p(num_chunks)
+        else:
+            raise ValueError(f"Unsupported node_specificity_mode: {mode}")
+
     def close(self) -> None:
         resources = [
             getattr(self, "chunk_embedding_store", None),
@@ -750,12 +771,19 @@ class HippoRAG:
         self.get_query_embeddings(queries)
 
         retrieval_results = []
+        # 【新增 1】：初始化本次检索的门控计数器（也可放在 __init__ 中累计）
+        gating_skipped_count = 0
+        total_rerank_calls = 0
 
         for q_idx, query in tqdm(enumerate(queries), desc="Retrieving", total=len(queries)):
             rerank_start = time.time()
             query_fact_scores = self.get_fact_scores(query)
             top_k_fact_indices, top_k_facts, rerank_log = self.rerank_facts(query, query_fact_scores)
             rerank_end = time.time()
+
+            total_rerank_calls += 1
+            if rerank_log.get('gating_skipped', False):
+                gating_skipped_count += 1
 
             self.rerank_time += rerank_end - rerank_start
 
@@ -777,12 +805,16 @@ class HippoRAG:
         retrieve_end_time = time.time()  # Record end time
 
         self.all_retrieval_time += retrieve_end_time - retrieve_start_time
+        # 【新增 3】：计算并打印门控跳过率
+        skip_rate = (gating_skipped_count / total_rerank_calls * 100) if total_rerank_calls > 0 else 0.0
+        self.last_gating_skip_rate = skip_rate  # 顺便存成属性，方便外部评测脚本读取
 
         logger.info(f"Total Retrieval Time {self.all_retrieval_time:.2f}s")
         logger.info(f"Total Recognition Memory Time {self.rerank_time:.2f}s")
         logger.info(f"Total PPR Time {self.ppr_time:.2f}s")
         logger.info(f"Total Misc Time {self.all_retrieval_time - (self.rerank_time + self.ppr_time):.2f}s")
-
+        logger.info(
+            f"Recognition Memory Gating Skip Rate: {skip_rate:.2f}% ({gating_skipped_count}/{total_rerank_calls})")
         # Evaluate retrieval
         if gold_docs is not None:
             k_list = [1, 2, 5, 10, 20, 30, 50, 100, 150, 200]
@@ -1923,9 +1955,17 @@ class HippoRAG:
                                                                 instruction=get_query_instruction('query_to_fact'),
                                                                 norm=True)
             
-        query_fact_scores = np.dot(self.fact_embeddings, query_embedding.T) # shape: (#facts, )
-        query_fact_scores = np.squeeze(query_fact_scores) if query_fact_scores.ndim == 2 else query_fact_scores
-        return min_max_normalize(query_fact_scores)
+        #query_fact_scores = np.dot(self.fact_embeddings, query_embedding.T) # shape: (#facts, )
+        #query_fact_scores = np.squeeze(query_fact_scores) if query_fact_scores.ndim == 2 else query_fact_scores
+        raw_scores = np.dot(self.fact_embeddings, query_embedding.T)  # shape: (#facts, )
+        raw_scores = np.squeeze(raw_scores) if raw_scores.ndim == 2 else raw_scores
+
+        # 【新增】：记录未归一化的最高余弦相似度，供置信度门控使用
+        self._last_max_raw_fact_sim = float(np.max(raw_scores)) if raw_scores.size > 0 else 0.0
+
+        return min_max_normalize(raw_scores)
+
+        #return min_max_normalize(query_fact_scores)
 
     def dense_passage_retrieval(self, query: str) -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -2061,8 +2101,12 @@ class HippoRAG:
                 if phrase_id is not None:
                     weighted_fact_score = fact_score
 
-                    if len(self.ent_node_to_chunk_ids.get(phrase_key, set())) > 0:
-                        weighted_fact_score /= len(self.ent_node_to_chunk_ids[phrase_key])
+                    num_chunks = len(self.ent_node_to_chunk_ids.get(phrase_key, set()))
+                    if num_chunks > 0:
+                        weighted_fact_score *= self._compute_node_specificity(num_chunks)
+
+                    #if len(self.ent_node_to_chunk_ids.get(phrase_key, set())) > 0:
+                        #//weighted_fact_score /= len(self.ent_node_to_chunk_ids[phrase_key])
 
                     phrase_weights[phrase_id] += weighted_fact_score
                     number_of_occurs[phrase_id] += 1
@@ -2159,16 +2203,63 @@ class HippoRAG:
             real_candidate_fact_ids = [self.fact_node_keys[idx] for idx in candidate_fact_indices]
             fact_row_dict = self.fact_embedding_store.get_rows(real_candidate_fact_ids)
             candidate_facts = [ast.literal_eval(fact_row_dict[id]['content']) for id in real_candidate_fact_ids]
-            
+
+            # 2. 【改进一：置信度门控】若 Top-1 原始余弦相似度极高，直接跳过 LLM 识别记忆
+            enable_gating = getattr(self.global_config, "enable_recognition_gating", True)
+            gating_threshold = getattr(self.global_config, "recognition_gating_threshold", 0.82)
+            max_raw_sim = getattr(self, "_last_max_raw_fact_sim", 0.0)
+
+            if enable_gating and max_raw_sim >= gating_threshold:
+                rerank_log = {
+                    'facts_before_rerank': candidate_facts,
+                    'facts_after_rerank': candidate_facts,
+                    'gating_skipped': True,
+                    'max_raw_sim': max_raw_sim,
+                }
+                return candidate_fact_indices, candidate_facts, rerank_log
+
+            # 3. 置信度不足时，调用 LLM 识别记忆过滤器
+            kept_indices, kept_facts, reranker_dict = self.rerank_filter(
+                query,
+                candidate_facts,
+                candidate_fact_indices,
+                len_after_rerank=link_top_k
+            )
+
+            # 4. 【改进二：软降权替代硬剔除】
+            soft_beta = getattr(self.global_config, "recognition_soft_downweight", 0.15)
+            if soft_beta > 0.0:
+                kept_set = set(kept_indices)
+                for idx in candidate_fact_indices:
+                    if idx not in kept_set:
+                        # 对被 LLM 否决的三元组进行软降权，而非彻底删除
+                        query_fact_scores[idx] *= soft_beta
+
+                # 返回全部候选三元组（已包含软降权后的得分），防止误杀导致 PPR 无种子
+                rerank_log = {
+                    'facts_before_rerank': candidate_facts,
+                    'facts_after_rerank': kept_facts,
+                    'gating_skipped': False,
+                    'soft_downweight_beta': soft_beta,
+                }
+                return candidate_fact_indices, candidate_facts, rerank_log
+            # 若 soft_beta == 0.0，则退化为原版硬过滤逻辑
+            rerank_log = {
+                'facts_before_rerank': candidate_facts,
+                'facts_after_rerank': kept_facts,
+                'gating_skipped': False,
+            }
+            return kept_indices, kept_facts, rerank_log
+
             # Rerank the facts
-            top_k_fact_indices, top_k_facts, reranker_dict = self.rerank_filter(query,
-                                                                                candidate_facts,
-                                                                                candidate_fact_indices,
-                                                                                len_after_rerank=link_top_k)
+            # top_k_fact_indices, top_k_facts, reranker_dict = self.rerank_filter(query,
+            #                                                                     candidate_facts,
+            #                                                                     candidate_fact_indices,
+            #                                                                     len_after_rerank=link_top_k)
+            #
+            #rerank_log = {'facts_before_rerank': candidate_facts, 'facts_after_rerank': top_k_facts}
             
-            rerank_log = {'facts_before_rerank': candidate_facts, 'facts_after_rerank': top_k_facts}
-            
-            return top_k_fact_indices, top_k_facts, rerank_log
+            #return top_k_fact_indices, top_k_facts, rerank_log
             
         except Exception as e:
             logger.error(f"Error in rerank_facts: {str(e)}")

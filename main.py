@@ -59,11 +59,12 @@ def get_gold_answers(samples):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="HippoRAG retrieval and QA experiments")
-    parser.add_argument("--dataset", default="musique", help="Dataset name under reproduce/dataset")
+    parser.add_argument("--dataset", default="2wikimultihopqa_100q", help="Dataset name under reproduce/dataset")
     parser.add_argument("--rag_type", choices=["hipporag", "standard"], default="hipporag", help="Retrieval method; standard reproduces the DPR-style dense baseline")
     parser.add_argument("--llm_base_url", default="https://api.openai.com/v1", help="OpenAI-compatible LLM base URL")
     parser.add_argument("--llm_name", default="gpt-4o-mini", help="LLM model name")
-    parser.add_argument("--embedding_name", default="nvidia/NV-Embed-v2", help="Embedding model name")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducible LLM generation")
+    parser.add_argument("--embedding_name", default="text-embedding-3-small", help="Embedding model name")
     parser.add_argument("--embedding_provider", choices=["openai", "transformers", "vllm", "gritlm", "nvembed", "contriever", "cohere"], help="Explicit embedding provider; otherwise inferred from the model name")
     parser.add_argument("--azure_endpoint", help="Azure OpenAI resource endpoint")
     parser.add_argument("--azure_api_version", help="Azure OpenAI API version for chat completions")
@@ -103,6 +104,8 @@ def main():
         save_dir=save_dir,
         llm_base_url=args.llm_base_url,
         llm_name=args.llm_name,
+        seed=args.seed,
+        temperature=0,
         azure_endpoint=args.azure_endpoint,
         azure_api_version=args.azure_api_version,
         azure_chat_deployment=args.azure_chat_deployment,
