@@ -42,3 +42,9 @@ outputs/
 presentation/output/
 presentation/node_modules/
 *.inspect.ndjson
+
+# Local-only folders (not part of the repo)
+project_report/
+project_report_v6/
+presentation/
+images/
